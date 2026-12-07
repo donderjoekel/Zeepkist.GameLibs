@@ -9,6 +9,10 @@ on:
         description: Run even if the Steam build id hasn't changed
         type: boolean
         default: false
+      dry_run:
+        description: Download, strip and read the version, but don't commit or publish
+        type: boolean
+        default: false
 
 concurrency: update-libs
 
@@ -37,7 +41,7 @@ jobs:
           current=$(cat buildid.txt 2>/dev/null || echo none)
           echo "current=$current latest=$latest"
           echo "buildid=$latest" >> "$GITHUB_OUTPUT"
-          if [[ "$latest" != "$current" || "${{ inputs.force }}" == "true" ]]; then
+          if [[ "$latest" != "$current" || "${{ inputs.force }}" == "true" || "${{ inputs.dry_run }}" == "true" ]]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -107,7 +111,25 @@ jobs:
           Set-Content package\GameLibs.nuspec $nuspec -NoNewline
           Set-Content buildid.txt '${{ needs.check.outputs.buildid }}'
 
+      - name: Show changes (dry run)
+        if: inputs.dry_run
+        run: |
+          git add -A package buildid.txt
+          git diff --cached --stat
+          git diff --cached -- package/GameLibs.nuspec buildid.txt
+          echo "### Dry run: ${{ steps.version.outputs.version }} (build ${{ needs.check.outputs.buildid }}), would publish: ${{ steps.version.outputs.changed }}" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload result (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ steps.version.outputs.version }}
+          path: |
+            package
+            buildid.txt
+
       - name: Commit and push
+        if: ${{ !inputs.dry_run }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -118,5 +140,5 @@ jobs:
           git push
 
       - name: Publish nuget
-        if: steps.version.outputs.changed == 'true'
+        if: ${{ !inputs.dry_run && steps.version.outputs.changed == 'true' }}
         run: gh workflow run main.yml --ref ${{ github.ref_name }}
