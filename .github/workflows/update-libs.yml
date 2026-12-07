@@ -1,17 +1,122 @@
 name: Update libs
 
 on:
+  schedule:
+    - cron: '17 * * * *' # hourly
   workflow_dispatch:
+    inputs:
+      force:
+        description: Run even if the Steam build id hasn't changed
+        type: boolean
+        default: false
+
+concurrency: update-libs
+
+env:
+  APP_ID: '1440670'
 
 jobs:
-  build:
-    runs-on: windows-latest
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      buildid: ${{ steps.check.outputs.buildid }}
+      changed: ${{ steps.check.outputs.changed }}
     steps:
-      - name: Setup steamcmd
-        uses: CyberAndrii/setup-steamcmd@v1
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: buildid.txt
+          sparse-checkout-cone-mode: false
 
-      - name: Update app
+      - name: Compare Steam build id
+        id: check
+        run: |
+          latest=$(curl -fsSL "https://api.steamcmd.net/v1/info/$APP_ID" | jq -r ".data[\"$APP_ID\"].depots.branches.public.buildid")
+          if ! [[ "$latest" =~ ^[0-9]+$ ]]; then echo "::error::Could not read build id (got '$latest')"; exit 1; fi
+          current=$(cat buildid.txt 2>/dev/null || echo none)
+          echo "current=$current latest=$latest"
+          echo "buildid=$latest" >> "$GITHUB_OUTPUT"
+          if [[ "$latest" != "$current" || "${{ inputs.force }}" == "true" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  update:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # push the updated libs
+      actions: write  # dispatch main.yml (pushes made with GITHUB_TOKEN don't trigger workflows)
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install UnityPy
+        run: pip install UnityPy
+
+      - name: Download DepotDownloader
+        run: |
+          gh release download DepotDownloader_3.4.0 -R SteamRE/DepotDownloader -p DepotDownloader-windows-x64.zip -D "$env:RUNNER_TEMP\dd"
+          Expand-Archive "$env:RUNNER_TEMP\dd\DepotDownloader-windows-x64.zip" -DestinationPath "$env:RUNNER_TEMP\dd"
+
+      - name: Download game assemblies
+        timeout-minutes: 15
         env:
-          USERNAME: ${{ secrets.STEAM_USERNAME }}
-          PASSWORD: ${{ secrets.STEAM_PASSWORD }}
-        run: steamcmd +login anonymous +app_update 1440670 validate +quit
+          STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
+          STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
+        run: |
+          & "$env:RUNNER_TEMP\dd\DepotDownloader.exe" -app $env:APP_ID -os windows `
+            -filelist tools\depot-filelist.txt -dir "$env:RUNNER_TEMP\game" `
+            -username $env:STEAM_USERNAME -password $env:STEAM_PASSWORD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$env:RUNNER_TEMP\game\Zeepkist_Data\Managed\Assembly-CSharp.dll")) {
+            Write-Error "Assembly-CSharp.dll was not downloaded"; exit 1
+          }
+
+      - name: Read game version
+        id: version
+        run: |
+          $version = python tools/read-version.py "$env:RUNNER_TEMP\game\Zeepkist_Data\sharedassets0.assets"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nuspec = Get-Content package\GameLibs.nuspec -Raw
+          $previous = [regex]::Match($nuspec, '<version>(.*?)</version>').Groups[1].Value
+          echo "Game version: $version (nuspec: $previous)"
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+          $changed = if ($version -ne $previous) { 'true' } else { 'false' }
+          echo "changed=$changed" >> $env:GITHUB_OUTPUT
+
+      - name: Strip and publicize
+        run: |
+          Remove-Item package\lib\*.dll
+          cmd /c strip-assembiles.bat "$env:RUNNER_TEMP\game\Zeepkist.exe"
+          if (-not (Test-Path package\lib\Assembly-CSharp.dll)) { Write-Error "NStrip produced no output"; exit 1 }
+
+      - name: Update nuspec and build id
+        run: |
+          $nuspec = Get-Content package\GameLibs.nuspec -Raw
+          $nuspec = $nuspec -replace '<version>.*?</version>', '<version>${{ steps.version.outputs.version }}</version>'
+          Set-Content package\GameLibs.nuspec $nuspec -NoNewline
+          Set-Content buildid.txt '${{ needs.check.outputs.buildid }}'
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A package buildid.txt
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) { echo "Nothing changed"; exit 0 }
+          git commit -m "${{ steps.version.outputs.version }}"
+          git push
+
+      - name: Publish nuget
+        if: steps.version.outputs.changed == 'true'
+        run: gh workflow run main.yml --ref ${{ github.ref_name }}

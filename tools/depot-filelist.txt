@@ -1,0 +1,2 @@
+regex:^Zeepkist_Data/Managed/.*\.dll$
+Zeepkist_Data/sharedassets0.assets
