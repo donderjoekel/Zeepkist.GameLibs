@@ -1,12 +1,24 @@
 name: Update libs
 
+# Two channels:
+#   public: Steam "public" branch -> commits to main          -> publishes e.g. 18.18.2108
+#   beta:   Steam beta branch     -> main + libs, force-pushed
+#           to the "beta" git branch                          -> publishes e.g. 19.999008.2115-beta
+# The beta channel only runs while the STEAM_BETA_PASSWORD secret is set and the
+# branch (repo variable STEAM_BETA_BRANCH, default "beta") is live on Steam.
+
 on:
   schedule:
     - cron: '17 * * * *' # hourly
   workflow_dispatch:
     inputs:
+      channel:
+        description: Which channel to check
+        type: choice
+        options: [all, public, beta]
+        default: all
       force:
-        description: Run even if the Steam build id hasn't changed
+        description: Run even if Steam hasn't changed
         type: boolean
         default: false
       dry_run:
@@ -18,6 +30,7 @@ concurrency: update-libs
 
 env:
   APP_ID: '1440670'
+  DD_VERSION: DepotDownloader_3.4.0
 
 jobs:
   check:
@@ -25,31 +38,82 @@ jobs:
     permissions:
       contents: read
     outputs:
-      buildid: ${{ steps.check.outputs.buildid }}
-      changed: ${{ steps.check.outputs.changed }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CHANNEL: ${{ inputs.channel || 'all' }}
+      RERUN: ${{ inputs.force || inputs.dry_run }}
+      BETA_BRANCH: ${{ vars.STEAM_BETA_BRANCH || 'beta' }}
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: buildid.txt
           sparse-checkout-cone-mode: false
 
-      - name: Compare Steam build id
-        id: check
+      - name: Check public branch
+        id: public
+        if: env.CHANNEL != 'beta'
         run: |
           latest=$(curl -fsSL "https://api.steamcmd.net/v1/info/$APP_ID" | jq -r ".data[\"$APP_ID\"].depots.branches.public.buildid")
           if ! [[ "$latest" =~ ^[0-9]+$ ]]; then echo "::error::Could not read build id (got '$latest')"; exit 1; fi
           current=$(cat buildid.txt 2>/dev/null || echo none)
-          echo "current=$current latest=$latest"
-          echo "buildid=$latest" >> "$GITHUB_OUTPUT"
-          if [[ "$latest" != "$current" || "${{ inputs.force }}" == "true" || "${{ inputs.dry_run }}" == "true" ]]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+          echo "public: current=$current latest=$latest"
+          if [[ "$latest" != "$current" || "$RERUN" == "true" ]]; then
+            echo "track=$latest" >> "$GITHUB_OUTPUT"
           fi
+
+      # Password-protected branches aren't listed publicly, so log in and ask for
+      # the beta manifest id instead of the build id.
+      - name: Check beta branch
+        id: beta
+        if: env.CHANNEL != 'public'
+        env:
+          STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
+          STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
+          BETA_PASSWORD: ${{ secrets.STEAM_BETA_PASSWORD }}
+        run: |
+          if [[ -z "$BETA_PASSWORD" ]]; then echo "No STEAM_BETA_PASSWORD secret, skipping beta"; exit 0; fi
+          gh release download "$DD_VERSION" -R SteamRE/DepotDownloader -p DepotDownloader-linux-x64.zip -D "$RUNNER_TEMP/dd"
+          unzip -q "$RUNNER_TEMP/dd/DepotDownloader-linux-x64.zip" -d "$RUNNER_TEMP/dd"
+          chmod +x "$RUNNER_TEMP/dd/DepotDownloader"
+          out=$("$RUNNER_TEMP/dd/DepotDownloader" -app "$APP_ID" -os windows -manifest-only -dir "$RUNNER_TEMP/manifest" \
+            -beta "$BETA_BRANCH" -betapassword "$BETA_PASSWORD" \
+            -username "$STEAM_USERNAME" -password "$STEAM_PASSWORD" 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          # DepotDownloader silently falls back to public when the branch is missing or the password is wrong.
+          if grep -qE "Trying public branch|was not found|Password was invalid" <<< "$out"; then
+            echo "Beta branch '$BETA_BRANCH' is not available, skipping beta"; exit 0
+          fi
+          latest=$(grep -oE '^Manifest [0-9]+' <<< "$out" | head -1 | cut -d' ' -f2)
+          if [[ -z "$latest" ]]; then echo "::error::Could not read beta manifest id"; exit 1; fi
+          current=$(gh api "repos/$GITHUB_REPOSITORY/contents/beta-manifest.txt?ref=beta" -q .content 2>/dev/null | base64 -d 2>/dev/null | tr -d '[:space:]' || true)
+          echo "beta: current=${current:-none} latest=$latest"
+          if [[ "$latest" != "$current" || "$RERUN" == "true" ]]; then
+            echo "track=$latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build matrix
+        id: matrix
+        env:
+          PUBLIC_TRACK: ${{ steps.public.outputs.track }}
+          BETA_TRACK: ${{ steps.beta.outputs.track }}
+        run: |
+          matrix=$(jq -cn --arg p "$PUBLIC_TRACK" --arg b "$BETA_TRACK" '[
+            (if $p != "" then {channel: "public", git_branch: "main", track: $p, track_file: "buildid.txt"} else empty end),
+            (if $b != "" then {channel: "beta",   git_branch: "beta", track: $b, track_file: "beta-manifest.txt"} else empty end)
+          ]')
+          echo "matrix=$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   update:
     needs: check
-    if: needs.check.outputs.changed == 'true'
+    if: needs.check.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1 # both channels end up dispatching main.yml; keep it orderly
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.matrix) }}
+    name: update (${{ matrix.channel }})
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -57,7 +121,10 @@ jobs:
       actions: write  # dispatch main.yml (pushes made with GITHUB_TOKEN don't trigger workflows)
     env:
       GH_TOKEN: ${{ github.token }}
+      CHANNEL: ${{ matrix.channel }}
+      BETA_BRANCH: ${{ vars.STEAM_BETA_BRANCH || 'beta' }}
     steps:
+      # Beta builds on top of the current stable libs/workflows, so both channels start from this ref.
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -69,7 +136,7 @@ jobs:
 
       - name: Download DepotDownloader
         run: |
-          gh release download DepotDownloader_3.4.0 -R SteamRE/DepotDownloader -p DepotDownloader-windows-x64.zip -D "$env:RUNNER_TEMP\dd"
+          gh release download $env:DD_VERSION -R SteamRE/DepotDownloader -p DepotDownloader-windows-x64.zip -D "$env:RUNNER_TEMP\dd"
           Expand-Archive "$env:RUNNER_TEMP\dd\DepotDownloader-windows-x64.zip" -DestinationPath "$env:RUNNER_TEMP\dd"
 
       - name: Download game assemblies
@@ -77,11 +144,16 @@ jobs:
         env:
           STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
           STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
+          BETA_PASSWORD: ${{ secrets.STEAM_BETA_PASSWORD }}
         run: |
-          & "$env:RUNNER_TEMP\dd\DepotDownloader.exe" -app $env:APP_ID -os windows `
-            -filelist tools\depot-filelist.txt -dir "$env:RUNNER_TEMP\game" `
-            -username $env:STEAM_USERNAME -password $env:STEAM_PASSWORD
+          $ddArgs = @('-app', $env:APP_ID, '-os', 'windows', '-filelist', 'tools\depot-filelist.txt',
+                      '-dir', "$env:RUNNER_TEMP\game", '-username', $env:STEAM_USERNAME, '-password', $env:STEAM_PASSWORD)
+          if ($env:CHANNEL -eq 'beta') { $ddArgs += @('-beta', $env:BETA_BRANCH, '-betapassword', $env:BETA_PASSWORD) }
+          & "$env:RUNNER_TEMP\dd\DepotDownloader.exe" @ddArgs 2>&1 | Tee-Object -Variable out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:CHANNEL -eq 'beta' -and ($out -match 'Trying public branch|was not found|Password was invalid')) {
+            Write-Error "Beta branch unavailable; DepotDownloader fell back to public"; exit 1
+          }
           if (-not (Test-Path "$env:RUNNER_TEMP\game\Zeepkist_Data\Managed\Assembly-CSharp.dll")) {
             Write-Error "Assembly-CSharp.dll was not downloaded"; exit 1
           }
@@ -89,11 +161,17 @@ jobs:
       - name: Read game version
         id: version
         run: |
-          $version = python tools/read-version.py "$env:RUNNER_TEMP\game\Zeepkist_Data\sharedassets0.assets"
+          $game = python tools/read-version.py "$env:RUNNER_TEMP\game\Zeepkist_Data\sharedassets0.assets"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $nuspec = Get-Content package\GameLibs.nuspec -Raw
           $previous = [regex]::Match($nuspec, '<version>(.*?)</version>').Groups[1].Value
-          echo "Game version: $version (nuspec: $previous)"
+          if ($env:CHANNEL -eq 'beta') {
+            # Keep the game's own beta version as-is (e.g. 19.999008.2115).
+            $version = "$game-beta"
+          } else {
+            $version = $game
+          }
+          echo "Game version: $game, package version: $version (stable nuspec: $previous)"
           echo "version=$version" >> $env:GITHUB_OUTPUT
           $changed = if ($version -ne $previous) { 'true' } else { 'false' }
           echo "changed=$changed" >> $env:GITHUB_OUTPUT
@@ -104,41 +182,41 @@ jobs:
           cmd /c strip-assembiles.bat "$env:RUNNER_TEMP\game\Zeepkist.exe"
           if (-not (Test-Path package\lib\Assembly-CSharp.dll)) { Write-Error "NStrip produced no output"; exit 1 }
 
-      - name: Update nuspec and build id
+      - name: Update nuspec and tracking file
         run: |
           $nuspec = Get-Content package\GameLibs.nuspec -Raw
           $nuspec = $nuspec -replace '<version>.*?</version>', '<version>${{ steps.version.outputs.version }}</version>'
           Set-Content package\GameLibs.nuspec $nuspec -NoNewline
-          Set-Content buildid.txt '${{ needs.check.outputs.buildid }}'
+          Set-Content ${{ matrix.track_file }} '${{ matrix.track }}'
 
       - name: Show changes (dry run)
         if: inputs.dry_run
         run: |
-          git add -A package buildid.txt
+          git add -A package ${{ matrix.track_file }}
           git diff --cached --stat
-          git diff --cached -- package/GameLibs.nuspec buildid.txt
-          echo "### Dry run: ${{ steps.version.outputs.version }} (build ${{ needs.check.outputs.buildid }}), would publish: ${{ steps.version.outputs.changed }}" >> $env:GITHUB_STEP_SUMMARY
+          git diff --cached -- package/GameLibs.nuspec ${{ matrix.track_file }}
+          echo "### Dry run ($env:CHANNEL): ${{ steps.version.outputs.version }}, would publish: ${{ steps.version.outputs.changed }}" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload result (dry run)
         if: inputs.dry_run
         uses: actions/upload-artifact@v4
         with:
-          name: package-${{ steps.version.outputs.version }}
+          name: package-${{ matrix.channel }}-${{ steps.version.outputs.version }}
           path: |
             package
-            buildid.txt
+            ${{ matrix.track_file }}
 
       - name: Commit and push
         if: ${{ !inputs.dry_run }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A package buildid.txt
+          git add -A package ${{ matrix.track_file }}
           git diff --cached --quiet
           if ($LASTEXITCODE -eq 0) { echo "Nothing changed"; exit 0 }
           git commit -m "${{ steps.version.outputs.version }}"
-          git push
+          if ($env:CHANNEL -eq 'beta') { git push --force origin HEAD:refs/heads/beta } else { git push }
 
       - name: Publish nuget
         if: ${{ !inputs.dry_run && steps.version.outputs.changed == 'true' }}
-        run: gh workflow run main.yml --ref ${{ github.ref_name }}
+        run: gh workflow run main.yml --ref ${{ matrix.git_branch }}
