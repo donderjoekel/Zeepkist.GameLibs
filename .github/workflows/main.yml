@@ -10,15 +10,16 @@ on:
 jobs:
   build:
     permissions:
+      contents: read
       id-token: write
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
-      - uses: NuGet/setup-nuget@v1.0.5
+      - uses: NuGet/setup-nuget@v4
 
       - name: Pack nuget
-        run: nuget pack package -OutputFileNamesWithoutVersion -OutputDirectory build -Properties "git=https://github.com/${{ github.repository }}.git;name=${{ github.event.repository.name }};author=${{ github.repository_owner }};description=${{ github.event.repository.description }}"
+        run: nuget pack package -OutputFileNamesWithoutVersion -OutputDirectory build -Properties "git=https://github.com/${{ github.repository }}.git;name=${{ github.event.repository.name }};author=Thundernerd;description=${{ github.event.repository.description }}"
         
       - name: NuGet login (OIDC → temp API key)
         uses: NuGet/login@v1
@@ -28,4 +29,4 @@ jobs:
 
       - name: Publish nuget
         run: |
-          nuget push "build/${{ github.event.repository.name }}.nupkg" -ApiKey ${{steps.login.outputs.NUGET_API_KEY}} -Source https://api.nuget.org/v3/index.json
+          nuget push "build/${{ github.event.repository.name }}.nupkg" -ApiKey ${{steps.login.outputs.NUGET_API_KEY}} -Source https://api.nuget.org/v3/index.json -SkipDuplicate
