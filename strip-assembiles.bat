@@ -23,4 +23,4 @@ set outPath=%~dp0\package\lib
   %~dp0\tools\NStrip.exe "%managedPath%\%%a" -o "%outPath%\%%a" -cg -p --cg-exclude-events
 ))
 
-pause
+if not defined CI pause
