@@ -3,7 +3,7 @@ name: Update libs
 # Two channels:
 #   public: Steam "public" branch -> commits to main          -> publishes e.g. 18.18.2108
 #   beta:   Steam beta branch     -> main + libs, force-pushed
-#           to the "beta" git branch                          -> publishes e.g. 18.18.2120-beta
+#           to the "beta" git branch                          -> publishes e.g. 19.999008.2115-beta
 # The beta channel only runs while the STEAM_BETA_PASSWORD secret is set and the
 # branch (repo variable STEAM_BETA_BRANCH, default "beta") is live on Steam.
 
@@ -166,12 +166,8 @@ jobs:
           $nuspec = Get-Content package\GameLibs.nuspec -Raw
           $previous = [regex]::Match($nuspec, '<version>(.*?)</version>').Groups[1].Value
           if ($env:CHANNEL -eq 'beta') {
-            # Betas report a placeholder patch (e.g. 18.999057.1981) that would outrank every
-            # stable release. Use the current stable patch and the beta's build instead, so
-            # 18.18.2108 < 18.18.2120-beta < the next stable (higher build or patch).
-            $g = $game.Split('.'); $s = $previous.Split('.')
-            $patch = if ($g[0] -eq $s[0]) { $s[1] } else { '0' }
-            $version = "$($g[0]).$patch.$($g[2])-beta"
+            # Keep the game's own beta version as-is (e.g. 19.999008.2115).
+            $version = "$game-beta"
           } else {
             $version = $game
           }

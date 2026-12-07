@@ -45,6 +45,6 @@ By default, only `Assembly-CSharp.dll` and `Assembly-CSharp-firstpass.dll` are p
 `.github/workflows/update-libs.yml` checks Steam every hour and updates and publishes the package when the game changes.
 
 - **Stable:** follows the Steam `public` branch. It commits to `main` and publishes the game version, e.g. `18.18.2108`.
-- **Beta:** set the `STEAM_BETA_PASSWORD` secret while a beta is live. Set the `STEAM_BETA_BRANCH` variable if the branch isn't called `beta`. The workflow builds the beta libs on top of `main`, force-pushes them to the `beta` git branch, and publishes `<major>.<stable patch>.<build>-beta`, e.g. `18.18.2120-beta`. The game reports a placeholder patch for betas (e.g. `999057`) that would outrank every stable release, which is why the stable patch is used instead. When the beta goes offline, the beta check skips itself and you can delete the secret.
+- **Beta:** set the `STEAM_BETA_PASSWORD` secret while a beta is live. Set the `STEAM_BETA_BRANCH` variable if the branch isn't called `beta`. The workflow builds the beta libs on top of `main`, force-pushes them to the `beta` git branch, and publishes the game's beta version with `-beta` appended, e.g. `19.999008.2115-beta`. When the beta goes offline, the beta check skips itself and you can delete the secret.
 
 The Steam account in `STEAM_USERNAME` / `STEAM_PASSWORD` needs to own the game and have Steam Guard turned off.
